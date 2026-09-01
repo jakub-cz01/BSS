@@ -1,0 +1,48 @@
+# --- Python environment ---
+.venv/
+venv/
+env/
+
+# --- Python bytecode / tool caches ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.coverage
+coverage.xml
+htmlcov/
+
+# --- Editor / OS clutter ---
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# --- Training artifacts ---
+# `exp/` is tracked so curated results (best checkpoints, metrics, plots) can be
+# reviewed without rerunning training. The pieces below are excluded because
+# they are either redundant or push individual/total repo size past GitHub's
+# limits (hard 100MB per file, soft ~1GB per repo):
+exp/**/last.pt
+exp/backups/
+exp/smoke_*/
+runs/
+wandb/
+lightning_logs/
+
+# --- Generated data manifests ---
+# CSVs produced by scripts/prepare_librimix.py contain absolute, machine-local
+# paths (e.g. D:/Datasets/...) - regenerate them locally instead of committing.
+data/manifests/
+
+# --- External tools ---
+# LibriMix is cloned separately by each user (see README setup instructions).
+# It ships its own git history and ~50MB of metadata CSVs that don't belong here.
+external/LibriMix/
+
