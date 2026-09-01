@@ -1,58 +1,66 @@
-﻿# Separacja mowy dwóch mówców na Libri2Mix (Conv-TasNet / DPRNN / SepFormer)
+﻿# Two-Speaker Speech Separation on Libri2Mix (Conv-TasNet / DPRNN / SepFormer)
 
-Repozytorium zawiera kompletny, jednospójny pipeline do treningu i ewaluacji modeli
-do _blind speech separation_ (BSS) w wariancie z dwoma mówcami i tłem szumowym
-(`Libri2Mix + WHAM`, wariant `sep_noisy`). Projekt powstał z myślą o jednym GPU
-klasy konsumenckiej (rozwijany i testowany na `RTX 3060 Ti 8GB`), stąd nacisk na
-konfigurowalne zużycie VRAM (mixed precision, gradient accumulation, cache
-trimming) oraz możliwość bezpiecznego wstrzymania/wznowienia treningu.
+This repository contains a complete, self-contained pipeline for training and
+evaluating _blind speech separation_ (BSS) models in a two-speaker, noisy
+background setting (`Libri2Mix + WHAM`, `sep_noisy` variant). The project was
+built around a single consumer-grade GPU (developed and tested on an
+`RTX 3060 Ti 8GB`), hence the emphasis on configurable VRAM usage (mixed
+precision, gradient accumulation, cache trimming) and the ability to safely
+pause and resume training.
 
-Obsługiwane architektury separatora (wybierane przez `model.type` w configu):
+Supported separator architectures (selected via `model.type` in the config):
 
-| `model.type` | Implementacja                                         | Charakterystyka                                     |
-| ------------ | ----------------------------------------------------- | --------------------------------------------------- |
-| `convtasnet` | `asteroid.models.ConvTasNet`                          | najlżejszy, najszybszy trening, dobry baseline      |
-| `dprnn`      | `asteroid.models.DPRNNTasNet`                         | dual-path RNN, lepsza jakość kosztem czasu treningu |
-| `sepformer`  | `speechbrain.lobes.models.dual_path.SepformerWrapper` | transformer dual-path, najkosztowniejszy pamięciowo |
+| `model.type` | Implementation                                        | Notes                                        |
+| ------------ | ----------------------------------------------------- | -------------------------------------------- |
+| `convtasnet` | `asteroid.models.ConvTasNet`                          | lightest, fastest to train, solid baseline   |
+| `dprnn`      | `asteroid.models.DPRNNTasNet`                         | dual-path RNN, better quality at higher cost |
+| `sepformer`  | `speechbrain.lobes.models.dual_path.SepformerWrapper` | dual-path transformer, most memory-hungry    |
 
-Wszystkie trzy modele współdzielą ten sam pipeline danych, tę samą funkcję straty
-(permutation-invariant SI-SDR) oraz te same skrypty treningu/ewaluacji/inferencji —
-zmiana architektury sprowadza się do podmiany pliku configu.
+All three models share the same data pipeline, the same loss function
+(permutation-invariant SI-SDR) and the same training/evaluation/inference
+scripts — switching architecture is just a matter of swapping the config file.
 
-## Spis treści
+## Table of contents
 
-1. [Struktura repozytorium](#1-struktura-repozytorium)
-2. [Instalacja środowiska](#2-instalacja-środowiska)
-3. [Przygotowanie danych (Libri2Mix + WHAM)](#3-przygotowanie-danych-libri2mix--wham)
-4. [Pliki konfiguracyjne](#4-pliki-konfiguracyjne)
-5. [Trening](#5-trening)
-6. [Ewaluacja (SI-SNRi)](#6-ewaluacja-si-snri)
-7. [Inferencja na pojedynczym pliku](#7-inferencja-na-pojedynczym-pliku)
-8. [Wizualizacja: spektrogramy i przebiegi czasowe](#8-wizualizacja-spektrogramy-i-przebiegi-czasowe)
-9. [Rozwiązywanie problemów](#9-rozwiązywanie-problemów)
-10. [Możliwe rozszerzenia](#10-możliwe-rozszerzenia)
+1. [Repository layout](#1-repository-layout)
+2. [Environment setup](#2-environment-setup)
+3. [Data preparation (Libri2Mix + WHAM)](#3-data-preparation-libri2mix--wham)
+4. [Configuration files](#4-configuration-files)
+5. [Training](#5-training)
+6. [Evaluation (SI-SNRi)](#6-evaluation-si-snri)
+7. [Inference on a single file](#7-inference-on-a-single-file)
+8. [Visualization: spectrograms and waveforms](#8-visualization-spectrograms-and-waveforms)
+9. [Troubleshooting](#9-troubleshooting)
+10. [Possible extensions](#10-possible-extensions)
 
-## 1) Struktura repozytorium
+## 1) Repository layout
 
 ```text
-configs/            pliki YAML z hiperparametrami (data / model / training)
-data/manifests/     wygenerowane lokalnie manifesty CSV (nieśledzone przez git)
-exp/                checkpointy, metryki i wykresy z treningu (nieśledzone przez git)
-external/LibriMix/  oficjalne narzędzie do generowania Libri2Mix (klonowane osobno)
-scripts/            punkty wejścia CLI: train / evaluate / infer / wizualizacje
+configs/            YAML files with hyperparameters (data / model / training)
+data/manifests/     locally generated CSV manifests (not tracked by git)
+exp/                checkpoints, metrics and plots from training (partially tracked, see .gitignore)
+external/LibriMix/  official Libri2Mix generation tool (cloned separately)
+scripts/            CLI entry points: train / evaluate / infer / visualizations
 src/bss/
-  data/             dataset PyTorch z augmentacją (gain, SNR, loudness, szum)
-  models/           wspólny builder modeli (Conv-TasNet, DPRNN, SepFormer)
-  train/            pętla treningowa, checkpointing, early stopping
-  viz/              spektrogramy i przebiegi czasowe do oceny jakościowej
+  data/             PyTorch dataset with augmentation (gain, SNR, loudness, noise)
+  models/           shared model builder (Conv-TasNet, DPRNN, SepFormer)
+  train/            training loop, checkpointing, early stopping
+  viz/              spectrograms and waveforms for qualitative evaluation
 ```
 
-Kod biblioteczny leży w `src/bss` (layout typu _src_), a wszystkie skrypty
-wykonywalne w `scripts/` — dzięki temu `import bss...` działa identycznie
-w skryptach, notebookach i w edytorze (patrz `python.analysis.extraPaths`
-w `.vscode/settings.json`).
+Library code lives under `src/bss` (a _src_ layout), while every runnable
+script lives in `scripts/` — this way `import bss...` behaves identically in
+scripts, notebooks and the editor (see `python.analysis.extraPaths` in
+`.vscode/settings.json`).
 
-## 2) Instalacja środowiska
+`exp/` is tracked in git, but only the curated, review-worthy artifacts:
+`best.pt` checkpoints, `metrics.json`, training plots and generated
+inference/visualization outputs. Resume-only `last.pt` checkpoints, old manual
+backups and throwaway smoke-test runs are excluded — see the comments in
+`.gitignore` for the exact rules and the size reasoning behind them (GitHub
+rejects any single file over 100 MB).
+
+## 2) Environment setup
 
 ```powershell
 python -m venv .venv
@@ -61,35 +69,36 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-Projekt był rozwijany pod Windows + PowerShell, ale nie korzysta z niczego
-platformowo specyficznego poza generatorem danych (patrz sekcja 3), więc
-uruchomienie treningu/ewaluacji na Linuksie wymaga jedynie odpowiedniej wersji
-`torch`/`torchaudio` pod posiadane CUDA.
+The project was developed on Windows + PowerShell, but nothing in the
+training/evaluation code itself is platform-specific beyond the dataset
+generation step (see section 3), so running it on Linux only requires a
+`torch`/`torchaudio` build matching your CUDA driver.
 
-## 3) Przygotowanie danych (Libri2Mix + WHAM)
+## 3) Data preparation (Libri2Mix + WHAM)
 
-Pipeline zakłada wariant `sep_noisy`: dwóch mówców z LibriSpeech zmiksowanych
-razem z szumem z WHAM. Zbiór generuje się oficjalnym narzędziem
-[LibriMix](https://github.com/JorisCos/LibriMix), sklonowanym do
-`external/LibriMix` (katalog jest celowo poza kontrolą wersji — patrz `.gitignore`).
+The pipeline assumes the `sep_noisy` variant: two LibriSpeech speakers mixed
+together with WHAM noise. The dataset is generated with the official
+[LibriMix](https://github.com/JorisCos/LibriMix) tool, cloned into
+`external/LibriMix` (that directory is intentionally excluded from version
+control — see `.gitignore`).
 
 ```powershell
 git clone https://github.com/JorisCos/LibriMix external/LibriMix
 ```
 
-### Wariant standardowy (Linux/macOS, oficjalny skrypt bash)
+### Standard route (Linux/macOS, official bash script)
 
 ```bash
 cd external/LibriMix
 bash generate_librimix.sh storage_dir
 ```
 
-### Wariant Windows
+### Windows route
 
-`generate_librimix.sh` opiera się na narzędziach uniksowych, więc pod Windows
-wygodniej skorzystać z `scripts/generate_librimix_windows.py`, który pobiera
-LibriSpeech + WHAM i woła te same skrypty Pythonowe z `external/LibriMix/scripts`
-bez pośrednictwa basha:
+`generate_librimix.sh` relies on Unix tooling, so on Windows it's more
+convenient to use `scripts/generate_librimix_windows.py`, which downloads
+LibriSpeech + WHAM and calls the same Python scripts from
+`external/LibriMix/scripts` without going through bash:
 
 ```powershell
 python scripts/generate_librimix_windows.py `
@@ -98,7 +107,7 @@ python scripts/generate_librimix_windows.py `
   --n_src 2
 ```
 
-Efektem (niezależnie od wariantu) jest katalog w stylu:
+Either route produces a directory structured like:
 
 ```text
 <LIBRI2MIX_ROOT>/wav8k/min/metadata/
@@ -107,11 +116,11 @@ Efektem (niezależnie od wariantu) jest katalog w stylu:
   mixture_test_mix_both.csv
 ```
 
-### Manifesty projektu
+### Project manifests
 
-Oficjalne metadane LibriMix mają nieco inny schemat kolumn niż oczekuje ten
-projekt, więc `scripts/prepare_librimix.py` normalizuje je do wspólnego formatu
-(`mix_path, s1_path, s2_path, noise_path`):
+The official LibriMix metadata uses a slightly different column schema than
+this project expects, so `scripts/prepare_librimix.py` normalizes it into a
+common format (`mix_path, s1_path, s2_path, noise_path`):
 
 ```powershell
 python scripts/prepare_librimix.py `
@@ -123,76 +132,75 @@ python scripts/prepare_librimix.py `
   --output_dir data/manifests
 ```
 
-Powstają pliki `data/manifests/{train,val,test}.csv`, na które wskazują sekcje
-`data.*_manifest` w konfigach. Manifesty zawierają bezwzględne ścieżki do
-plików audio na dysku lokalnym, dlatego nie są wersjonowane — każdy, kto
-klonuje repozytorium, generuje je u siebie.
+This produces `data/manifests/{train,val,test}.csv`, which the `data.*_manifest`
+config sections point to. The manifests contain absolute, local-disk paths to
+audio files, so they are not version-controlled — anyone cloning the
+repository regenerates them locally.
 
-### Dodatkowy szum (opcjonalnie)
+### Extra noise (optional)
 
-`scripts/build_noises_index.py` indeksuje dowolny katalog z plikami `.wav`
-(np. korpus MUSAN) do CSV, który dataset treningowy może domieszkowywać do
-miksu niezależnie od szumu WHAM już obecnego w manifeście (patrz
-`data.musan_noise_dir` / `data.musan_mix_probability` w configu).
+`scripts/build_noises_index.py` indexes any directory of `.wav` files (e.g. the
+MUSAN corpus) into a CSV that the training dataset can mix in on top of the
+WHAM noise already present in the manifest (see `data.musan_noise_dir` /
+`data.musan_mix_probability` in the config).
 
 ```powershell
 python scripts/build_noises_index.py --noise_dir D:/Datasets/musan/noise --output_csv data/noise_index.csv
 ```
 
-## 4) Pliki konfiguracyjne
+## 4) Configuration files
 
-Każdy config w `configs/*.yaml` ma trzy sekcje:
+Every config under `configs/*.yaml` has three sections:
 
-- **`data`** — ścieżki do manifestów, częstotliwość próbkowania, długość
-  segmentu treningowego oraz parametry losowej augmentacji (zakres SNR,
-  gain mówców, docelowa głośność w dBFS, prawdopodobieństwo domieszkowania
-  szumu MUSAN).
-- **`model`** — `type` (`convtasnet` / `dprnn` / `sepformer`) plus parametry
-  architektury przekazywane bezpośrednio do konstruktora modelu (patrz
+- **`data`** — manifest paths, sample rate, training segment length, and
+  random augmentation ranges (SNR, per-speaker gain, target loudness in
+  dBFS, MUSAN mix-in probability).
+- **`model`** — `type` (`convtasnet` / `dprnn` / `sepformer`) plus
+  architecture parameters passed directly to the model constructor (see
   `src/bss/models/factory.py`).
-- **`training`** — hiperparametry optymalizacji (LR, scheduler, early
-  stopping), ustawienia AMP/VRAM oraz `exp_dir`, czyli katalog wyjściowy na
-  checkpointy i metryki.
+- **`training`** — optimization hyperparameters (LR, scheduler, early
+  stopping), AMP/VRAM settings, and `exp_dir`, the output directory for
+  checkpoints and metrics.
 
-Gotowe presety: `configs/convtasnet_3.yaml`, `configs/dprnn.yaml`,
-`configs/sepformer.yaml` (pełnowymiarowe treningi) oraz `configs/*_smoke.yaml`
-(mikro-zbiory do szybkiej weryfikacji, że pipeline w ogóle się uruchamia).
+Ready-made presets: `configs/convtasnet_3.yaml`, `configs/dprnn.yaml`,
+`configs/sepformer.yaml` (full-scale training runs) plus `configs/*_smoke.yaml`
+(tiny datasets for quickly verifying the pipeline runs at all).
 
-## 5) Trening
+## 5) Training
 
 ```powershell
 python scripts/train.py --config configs/convtasnet_3.yaml
 ```
 
-Funkcja straty to permutation-invariant negative SI-SDR (`asteroid.losses.PITLossWrapper`
-z własną implementacją kosztu w `src/bss/train/trainer.py`) — model nie jest karany
-za zamianę kolejności mówców na wyjściu, bo strata liczona jest dla
-najlepszego dopasowania estymat do referencji.
+The loss is permutation-invariant negative SI-SDR (`asteroid.losses.PITLossWrapper`
+with a custom cost implementation in `src/bss/train/trainer.py`) — the model
+is not penalized for swapping speaker order on its outputs, since the loss is
+computed for the best-matching assignment between estimates and references.
 
-Co zapisuje się w `training.exp_dir`:
+What gets written to `training.exp_dir`:
 
-- `best.pt` / `last.pt` — checkpoint z najlepszą stratą walidacyjną oraz
-  najświeższy stan (do wznowienia treningu),
-- `metrics.json` — historia strat i LR per epoka,
-- `sisnr_by_epoch.png` — wykres SI-SNR (train/val) w funkcji epoki.
+- `best.pt` / `last.pt` — the checkpoint with the best validation loss, and
+  the most recent state (for resuming training),
+- `metrics.json` — loss and LR history per epoch,
+- `sisnr_by_epoch.png` — a plot of SI-SNR (train/val) over epochs.
 
-**Wznowienie po przerwaniu:**
+**Resuming after an interruption:**
 
 ```powershell
 python scripts/train.py --config configs/convtasnet_3.yaml --resume
 ```
 
-**Bezpieczne zatrzymanie w trakcie treningu** (bez `Ctrl+C`, które i tak jest
-obsłużone i również zapisuje checkpoint): utwórz plik `PAUSE` w katalogu
-`exp_dir` — trener sprawdza jego obecność po każdym kroku i kończy epokę
-zapisem stanu, zamiast przerywać w środku batcha.
+**Safely stopping training mid-run** (as an alternative to `Ctrl+C`, which is
+also handled and saves a checkpoint): create a `PAUSE` file inside `exp_dir`
+— the trainer checks for it after every step and finishes the epoch by saving
+state, instead of being interrupted mid-batch.
 
-`scripts/train_dprnn.py` i `scripts/train_sepformer.py` to cienkie wrappery
-wokół tego samego `train_model()` z innym configiem domyślnym — wygodne, gdy
-uruchamia się treningi wsadowo, ale funkcjonalnie równoważne wywołaniu
-`scripts/train.py --config <odpowiedni_config>`.
+`scripts/train_dprnn.py` and `scripts/train_sepformer.py` are thin wrappers
+around the same `train_model()` with a different default config — convenient
+for batch-launching runs, but functionally equivalent to calling
+`scripts/train.py --config <matching_config>`.
 
-## 6) Ewaluacja (SI-SNRi)
+## 6) Evaluation (SI-SNRi)
 
 ```powershell
 python scripts/evaluate.py `
@@ -201,19 +209,20 @@ python scripts/evaluate.py `
   --output exp/convtasnet_3/eval_metrics.json
 ```
 
-Metryką jakości jest **SI-SNRi** (SI-SNR improvement): różnica między SI-SNR
-uzyskanym po separacji a SI-SNR liczonym tak, jakby modelem był "brak
-separacji" (surowa mieszanina porównana z każdym mówcą osobno). Dodatnia
-wartość oznacza realną poprawę względem trywialnego baseline'u. Ewaluacja
-sama dobiera permutację wyjść do referencji (2 mówców → sprawdzane są obie
-możliwe pary), więc wynik nie zależy od tego, na którym wyjściu sieć
-"zdecydowała się" umieścić którego mówcę.
+The quality metric is **SI-SNRi** (SI-SNR improvement): the difference between
+the SI-SNR achieved after separation and the SI-SNR of a "do nothing" baseline
+(the raw mixture compared against each speaker individually). A positive value
+means the model provides a genuine improvement over that trivial baseline.
+Evaluation picks the output permutation that best matches the references on
+its own (with 2 speakers, both possible pairings are checked), so the result
+does not depend on which output channel the network "decided" to place which
+speaker on.
 
-Wynik trafia do pliku JSON z polami `mean_sisnri_db`, `min_sisnri_db`,
-`max_sisnri_db` oraz liczbą ewaluowanych próbek — to jest liczba, którą warto
-raportować przy porównaniu architektur.
+The result is written to a JSON file with `mean_sisnri_db`, `min_sisnri_db`,
+`max_sisnri_db`, and the number of evaluated samples — this is the number
+worth reporting when comparing architectures.
 
-## 7) Inferencja na pojedynczym pliku
+## 7) Inference on a single file
 
 ```powershell
 python scripts/infer.py `
@@ -225,37 +234,37 @@ python scripts/infer.py `
   --save_waveforms
 ```
 
-Skrypt wczytuje dowolny plik WAV (resampluje do częstotliwości z configu,
-jeśli trzeba), zapisuje odseparowane ślady (`{prefix}_s1.wav`, `{prefix}_s2.wav`)
-i opcjonalnie generuje wykresy porównawcze opisane w sekcji 8. Nie wymaga
-plików referencyjnych — nadaje się więc do testowania na dowolnym nagraniu
-spoza zbioru Libri2Mix.
+The script loads any WAV file (resampling to the config's sample rate if
+needed), writes the separated tracks (`{prefix}_s1.wav`, `{prefix}_s2.wav`),
+and optionally generates the comparison plots described in section 8. It does
+not require reference files, so it works on any recording, not just samples
+from Libri2Mix.
 
-## 8) Wizualizacja: spektrogramy i przebiegi czasowe
+## 8) Visualization: spectrograms and waveforms
 
-Moduł `src/bss/viz/spectrogram.py` generuje dwa rodzaje wykresów, spójne
-strukturalnie: pierwszy wiersz to zawsze mieszanina, a każdy kolejny wiersz
-odpowiada jednemu mówcy w układzie **źródło oryginalne | źródło odseparowane
-| różnica**. Wszystkie osie Y (waveformy) mają wspólną, stałą skalę w obrębie
-jednej figury, dzięki czemu amplitudy są bezpośrednio porównywalne, a
-spektrogramy różnicowe używają osobnej, symetrycznej skali dB (-30…+30 dB),
-żeby małe różnice nie ginęły na tle skali sygnału właściwego (-80…0 dB).
+The `src/bss/viz/spectrogram.py` module generates two kinds of plots with the
+same layout: the first row is always the mixture, and every following row
+corresponds to one speaker, laid out as **original source | separated source
+| difference**. All Y-axes (waveforms) share a single, fixed scale within one
+figure, so amplitudes are directly comparable, while difference spectrograms
+use a separate, symmetric dB scale (-30...+30 dB) so small differences aren't
+lost against the scale of the actual signal (-80...0 dB).
 
-Modele trenowane z permutation-invariant SI-SDR mają arbitralną kolejność i
-skalę wyjść — zanim cokolwiek zostanie narysowane, `_align_sources_to_reference()`
-dobiera permutację minimalizującą scale-invariant MSE między estymatami a
-referencjami (przez `scipy.optimize.linear_sum_assignment`) i przeskalowuje
-każde odseparowane źródło do amplitudy referencji metodą najmniejszych
-kwadratów. Bez tego kroku wykresy różnicowe pokazywałyby głównie przypadkową
-zamianę kanałów albo różnicę wzmocnienia, a nie faktyczne błędy separacji.
+Models trained with permutation-invariant SI-SDR have an arbitrary output
+order and scale — before anything is plotted, `_align_sources_to_reference()`
+picks the permutation that minimizes scale-invariant MSE between estimates
+and references (via `scipy.optimize.linear_sum_assignment`) and rescales each
+separated source to the reference's amplitude using least squares. Without
+this step, the difference plots would mostly show a random channel swap or a
+gain mismatch, rather than actual separation errors.
 
-**Pojedynczy plik** — flagi `--save_spectrograms` / `--save_waveforms` w
-`scripts/infer.py` (patrz sekcja 7). Ponieważ `infer.py` działa na dowolnym
-pliku bez referencji, porównanie ogranicza się do mieszaniny i estymat (bez
-kolumny referencyjnej, bez korekty permutacji).
+**Single file** — the `--save_spectrograms` / `--save_waveforms` flags in
+`scripts/infer.py` (see section 7). Since `infer.py` works on any file without
+references, the comparison is limited to mixture vs. estimates (no reference
+column, no permutation correction).
 
-**Wiele próbek ze zbioru testowego** (z referencjami, więc z pełną korektą
-permutacji/skali):
+**Multiple test-set samples** (with references, so with full permutation/scale
+correction):
 
 ```powershell
 python scripts/visualize_spectrogram.py `
@@ -266,39 +275,38 @@ python scripts/visualize_spectrogram.py `
   --save_waveforms
 ```
 
-Generuje `sample_000_spectrogram_comparison.png`, `sample_000_waveform_comparison.png`
-itd. dla `--num_samples` kolejnych przykładów z `data.test_manifest`. Tytuł
-każdego wykresu zawiera nazwę architektury (`model_label()`), co ułatwia
-opisywanie ilustracji przy porównywaniu modeli.
+Generates `sample_000_spectrogram_comparison.png`, `sample_000_waveform_comparison.png`,
+etc. for `--num_samples` consecutive examples from `data.test_manifest`. Every
+plot title includes the architecture name (`model_label()`), which makes it
+easier to caption figures when comparing models.
 
-## 9) Rozwiązywanie problemów
+## 9) Troubleshooting
 
-- **`ValueError: Unsupported model.type=...`** — sprawdź literówkę w
-  `model.type`; dozwolone wartości i aliasy są wypisane w komunikacie błędu
-  (patrz `resolve_model_type()` w `src/bss/models/factory.py`).
+- **`ValueError: Unsupported model.type=...`** — check for a typo in
+  `model.type`; the allowed values and aliases are printed in the error
+  message (see `resolve_model_type()` in `src/bss/models/factory.py`).
 - **SepFormer + `AttributeError: module 'torchaudio' has no attribute
-'list_audio_backends'`** — nowsze wersje `torchaudio` usunęły tę funkcję, a
-  SpeechBrain wciąż jej oczekuje przy imporcie; `factory.py` wstrzykuje
-  bezpieczny shim automatycznie, więc błąd nie powinien się pojawiać, ale
-  jeśli występuje, sprawdź zainstalowaną wersję `torchaudio` względem
-  `requirements.txt`.
-- **Trening zapełnia VRAM / OOM** — zmniejsz `batch_size` lub podnieś
-  `grad_accum_steps` (efektywny batch pozostaje taki sam), albo zmniejsz
-  `cuda_cache_trim_threshold_pct`, żeby trener częściej zwalniał cache CUDA.
+'list_audio_backends'`** — newer `torchaudio` releases dropped this
+  function, but SpeechBrain still expects it at import time; `factory.py`
+  injects a safe shim automatically, so this error shouldn't occur, but if it
+  does, check your installed `torchaudio` version against `requirements.txt`.
+- **Training fills up VRAM / OOM** — lower `batch_size` or raise
+  `grad_accum_steps` (the effective batch size stays the same), or lower
+  `cuda_cache_trim_threshold_pct` so the trainer frees the CUDA cache more
+  often.
 - **`external/LibriMix/scripts/create_librimix_from_metadata.py --types mix_clean`
-  wywala się** — znany problem w oficjalnym skrypcie (próba zapisu do `noise/`
-  bez wcześniejszego utworzenia katalogu); najprostszy obchodny sposób to
-  generowanie od razu `--types mix_clean mix_both`.
+  crashes** — a known issue in the official script (it tries to write into
+  `noise/` without creating the directory first); the simplest workaround is
+  to generate `--types mix_clean mix_both` right away.
 
-## 10) Możliwe rozszerzenia
+## 10) Possible extensions
 
-- Dodanie kolejnych architektur do `src/bss/models/factory.py` — wystarczy
-  dopisać gałąź w `build_model()` i nowy config, reszta pipeline'u (dataset,
-  trener, ewaluacja, wizualizacje) działa bez zmian.
-- Wsparcie dla >2 mówców — obecnie `n_src=2` jest zaszyte w datasetach
-  (`Libri2MixDynamicNoisyDataset`, `Libri2MixEvalDataset`) i w `evaluate.py`
-  (`best_perm_sisnr` sprawdza tylko dwie permutacje); przy Libri3Mix trzeba by
-  to uogólnić na `itertools.permutations`.
-- Automatyczne generowanie tabeli porównawczej modeli (SI-SNRi + czas
-  treningu + liczba parametrów) na podstawie plików `eval_metrics.json` z
-  poszczególnych `exp/<model>/`.
+- Adding more architectures to `src/bss/models/factory.py` — just add a
+  branch in `build_model()` and a new config; the rest of the pipeline
+  (dataset, trainer, evaluation, visualizations) works unchanged.
+- Support for more than 2 speakers — `n_src=2` is currently hardcoded into the
+  datasets (`Libri2MixDynamicNoisyDataset`, `Libri2MixEvalDataset`) and into
+  `evaluate.py` (`best_perm_sisnr` only checks two permutations); for
+  Libri3Mix this would need to be generalized to `itertools.permutations`.
+- Automatically generating a model comparison table (SI-SNRi + training time +
+  parameter count) from the `eval_metrics.json` files under each `exp/<model>/`.
