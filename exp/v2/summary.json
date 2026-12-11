@@ -1,0 +1,10 @@
+{
+  "convtasnet_clean": {},
+  "dprnn_clean": {},
+  "sepformer_clean": {},
+  "mossformer2_clean": {},
+  "convtasnet_noisy": {},
+  "dprnn_noisy": {},
+  "sepformer_noisy": {},
+  "mossformer2_noisy": {}
+}

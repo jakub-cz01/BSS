@@ -1,0 +1,21 @@
+# convtasnet / clean. Model size chosen by scripts/profile_vram.py (candidate 'B160_H640_R3'):
+# 7.783 M params, peak reserved VRAM 5.797 GB at batch 4 x 4 s, bf16.
+base: base.yaml
+run_name: convtasnet_clean
+data:
+  variant: clean
+model:
+  type: convtasnet
+  n_src: 2
+  sample_rate: 8000
+  n_filters: 512
+  kernel_size: 16
+  stride: 8
+  n_blocks: 8
+  n_repeats: 3
+  bn_chan: 160
+  hid_chan: 640
+  skip_chan: 160
+  conv_kernel_size: 3
+  norm_type: gLN
+  mask_act: relu

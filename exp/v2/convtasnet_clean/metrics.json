@@ -1,0 +1,110 @@
+{
+  "run_name": "convtasnet_clean",
+  "model": "Conv-TasNet",
+  "model_type": "convtasnet",
+  "variant": "clean",
+  "params_m": 7.783,
+  "steps_per_epoch": 3475,
+  "val_metadata": "D:/Datasets/Libri2Mix_clean_20260319/Libri2Mix/wav8k/min/metadata/mixture_dev_mix_clean.csv",
+  "status": "running",
+  "config": {
+    "data": {
+      "sample_rate": 8000,
+      "segment_seconds": 4.0,
+      "epoch_size": 13900,
+      "speech_index": "D:/Datasets/cache_8k/librispeech_train-clean-100.csv",
+      "noise_index": "D:/Datasets/cache_8k/wham_tr.csv",
+      "min_utterance_seconds": 1.0,
+      "clean_rel_level_db": 2.5,
+      "noisy_gain_db_min": -6.0,
+      "noisy_gain_db_max": 6.0,
+      "snr_db_min": -5.0,
+      "snr_db_max": 10.0,
+      "target_dbfs_min": -30.0,
+      "target_dbfs_max": -18.0,
+      "metadata_dir": "D:/Datasets/Libri2Mix_clean_20260319/Libri2Mix/wav8k/min/metadata",
+      "val_split": "dev",
+      "test_split": "test",
+      "val_max_items": 1000,
+      "quality_items": 300,
+      "smoke": {
+        "epoch_size": 200,
+        "val_max_items": 40,
+        "full_val_max_items": 60,
+        "quality_items": 20
+      },
+      "variant": "clean"
+    },
+    "training": {
+      "seed": 42,
+      "exp_root": "exp/v2",
+      "epochs": 150,
+      "batch_size": 4,
+      "learning_rate": 0.00025,
+      "min_lr": 1e-06,
+      "warmup_steps": 2000,
+      "betas": [
+        0.9,
+        0.999
+      ],
+      "weight_decay": 0.01,
+      "grad_clip_norm": 5.0,
+      "amp_dtype": "bf16",
+      "memory_cap_gb": 7.0,
+      "num_workers": 2,
+      "eval_loader_workers": 2,
+      "metric_workers": 3,
+      "quality_every": 10,
+      "pause_file_name": "PAUSE",
+      "smoke": {
+        "epochs": 2,
+        "warmup_steps": 20,
+        "quality_every": 1
+      }
+    },
+    "run_name": "convtasnet_clean",
+    "model": {
+      "type": "convtasnet",
+      "n_src": 2,
+      "sample_rate": 8000,
+      "n_filters": 512,
+      "kernel_size": 16,
+      "stride": 8,
+      "n_blocks": 8,
+      "n_repeats": 3,
+      "bn_chan": 160,
+      "hid_chan": 640,
+      "skip_chan": 160,
+      "conv_kernel_size": 3,
+      "norm_type": "gLN",
+      "mask_act": "relu"
+    }
+  },
+  "epochs": [
+    {
+      "epoch": 1,
+      "train_loss": -2.29112566814577,
+      "train_si_sdr": 2.29112566814577,
+      "val_si_sdr": 3.667812449350953,
+      "val_si_sdri": 3.667351616308093,
+      "val_n": 1000,
+      "lr_end": 0.00024999504244833254,
+      "skipped_steps": 0,
+      "epoch_train_s": 1105.5,
+      "val_s": 79.4,
+      "peak_vram_train_mb": 6002.0,
+      "peak_vram_total_mb": 6002.0,
+      "q_pesq_nb": 1.6742825676997504,
+      "q_stoi": 0.7564079706775925,
+      "q_estoi": 0.5821078810872804,
+      "q_sdri": 3.989704626877333,
+      "full_val_si_sdr": 3.6047015472324566,
+      "full_val_si_sdri": 3.605454430701832,
+      "full_val_n": 3000,
+      "full_val_s": 225.9,
+      "best_epoch": 1
+    }
+  ],
+  "best_epoch": 1,
+  "best_val_si_sdri": 3.667351616308093
+}

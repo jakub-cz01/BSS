@@ -1,0 +1,27 @@
+# sepformer / clean. Model size chosen by scripts/profile_vram.py (candidate 'd192_4x4_n2'):
+# 7.349 M params, peak reserved VRAM 5.605 GB at batch 4 x 4 s, bf16.
+base: base.yaml
+run_name: sepformer_clean
+data:
+  variant: clean
+model:
+  type: sepformer
+  n_src: 2
+  encoder_kernel_size: 16
+  encoder_in_nchannels: 1
+  encoder_out_nchannels: 192
+  masknet_chunksize: 250
+  masknet_numlayers: 2
+  masknet_norm: ln
+  masknet_useextralinearlayer: false
+  masknet_extraskipconnection: true
+  intra_numlayers: 4
+  inter_numlayers: 4
+  intra_nhead: 6
+  inter_nhead: 6
+  intra_dffn: 768
+  inter_dffn: 768
+  intra_use_positional: true
+  inter_use_positional: true
+  intra_norm_before: true
+  inter_norm_before: true

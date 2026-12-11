@@ -1,0 +1,26 @@
+{
+  "concurrency": {
+    "n_concurrent": 3,
+    "rows": [
+      {
+        "model": "convtasnet",
+        "alone_step_s": 0.1177,
+        "concurrent_step_s": 0.2205,
+        "slowdown": 1.87
+      },
+      {
+        "model": "dprnn",
+        "alone_step_s": 0.1663,
+        "concurrent_step_s": 0.2706,
+        "slowdown": 1.63
+      },
+      {
+        "model": "sepformer",
+        "alone_step_s": 0.0922,
+        "concurrent_step_s": 0.1877,
+        "slowdown": 2.04
+      }
+    ],
+    "throughput_gain_vs_sequential": 1.39
+  }
+}

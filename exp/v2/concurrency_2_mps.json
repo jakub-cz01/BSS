@@ -1,0 +1,20 @@
+{
+  "concurrency": {
+    "n_concurrent": 2,
+    "rows": [
+      {
+        "model": "convtasnet",
+        "alone_step_s": 0.1171,
+        "concurrent_step_s": 0.161,
+        "slowdown": 1.37
+      },
+      {
+        "model": "dprnn",
+        "alone_step_s": 0.1632,
+        "concurrent_step_s": 0.2042,
+        "slowdown": 1.25
+      }
+    ],
+    "throughput_gain_vs_sequential": 1.37
+  }
+}

@@ -7,7 +7,6 @@ import sys
 import soundfile as sf
 import torch
 import torchaudio.functional as F
-import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +14,8 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from bss.config import load_config
+from bss.inference import separate
 from bss.models import build_model, model_label
 from bss.viz import plot_spectrogram_comparison, plot_waveform_comparison
 
@@ -50,8 +51,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    with open(args.config, "r", encoding="utf-8") as file:
-        config = yaml.safe_load(file)
+    config = load_config(args.config)
 
     print(f"Using model: {model_label(config)}")
 
@@ -59,8 +59,9 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     model = build_model(config).to(device)
-    checkpoint = torch.load(args.checkpoint, map_location=device)
-    model.load_state_dict(checkpoint["model_state"])
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    # v2 checkpoints store weights under "model", v1 (legacy) under "model_state".
+    model.load_state_dict(checkpoint["model"] if "model" in checkpoint else checkpoint["model_state"])
     model.eval()
 
     mixture, mix_sr = _load_audio(args.input_wav)
@@ -68,7 +69,9 @@ def main() -> None:
         mixture = F.resample(mixture.unsqueeze(0), mix_sr, sample_rate).squeeze(0)
 
     with torch.no_grad():
-        est_sources = model(mixture.unsqueeze(0).to(device))[0].cpu()
+        mix_dev = mixture.unsqueeze(0).to(device)
+        est_sources = separate(model, mix_dev, amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
+                               sample_rate=sample_rate)[0].cpu()
 
     est_sources = _safe_peak_normalize(est_sources)
     mixture = _safe_peak_normalize(mixture)

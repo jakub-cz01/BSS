@@ -1,0 +1,32 @@
+{
+  "concurrency": {
+    "n_concurrent": 4,
+    "rows": [
+      {
+        "model": "convtasnet",
+        "alone_step_s": 0.1173,
+        "concurrent_step_s": 0.4825,
+        "slowdown": 4.11
+      },
+      {
+        "model": "dprnn",
+        "alone_step_s": 0.166,
+        "concurrent_step_s": 0.4569,
+        "slowdown": 2.75
+      },
+      {
+        "model": "sepformer",
+        "alone_step_s": 0.0921,
+        "concurrent_step_s": 0.4107,
+        "slowdown": 4.46
+      },
+      {
+        "model": "mossformer2",
+        "alone_step_s": 0.1531,
+        "concurrent_step_s": 0.5171,
+        "slowdown": 3.38
+      }
+    ],
+    "throughput_gain_vs_sequential": 1.02
+  }
+}

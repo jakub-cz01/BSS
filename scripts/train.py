@@ -1,36 +1,26 @@
+"""Train one v2 run: python scripts/train.py --config configs/v2/<model>_<variant>.yaml [--resume] [--smoke]"""
+
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import sys
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+sys.path.insert(0, str(ROOT / "src"))
 
-from bss.train import train_model
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Train Conv-TasNet on Libri2Mix noisy")
-    parser.add_argument(
-        "--config",
-        type=str,
-        default="configs/convtasnet_3060ti.yaml",
-        help="Path to YAML config",
-    )
-    parser.add_argument(
-        "--resume",
-        action="store_true",
-        help="Resume training from exp_dir/last.pt if available",
-    )
-    return parser.parse_args()
+from bss.train import train_model  # noqa: E402
 
 
 def main() -> None:
-    args = parse_args()
-    train_model(args.config, resume=args.resume)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, help="configs/v2/<model>_<variant>.yaml")
+    parser.add_argument("--resume", action="store_true", help="continue from <run>/last.pt if present")
+    parser.add_argument("--smoke", action="store_true", help="tiny pipeline check (2 epochs x 200 examples)")
+    parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
+                        help="runtime-only overrides, e.g. training.num_workers=2 training.metric_workers=3")
+    args = parser.parse_args()
+    train_model(args.config, resume=args.resume, smoke=args.smoke, overrides=args.set)
 
 
 if __name__ == "__main__":

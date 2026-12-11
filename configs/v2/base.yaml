@@ -1,0 +1,62 @@
+# Shared settings for all 8 v2 runs (4 models x {clean, noisy}).
+# Per-run files only set run_name, data.variant and the model size; everything
+# below (data pipeline, optimisation, evaluation) is identical across models.
+
+data:
+  sample_rate: 8000
+  segment_seconds: 4.0
+  epoch_size: 13900                 # = Libri2Mix train-100 size; fresh dynamic mixtures every epoch
+
+  # Dynamic mixing sources (8 kHz cache built by scripts/cache_8k.py)
+  speech_index: D:/Datasets/cache_8k/librispeech_train-clean-100.csv
+  noise_index: D:/Datasets/cache_8k/wham_tr.csv
+  min_utterance_seconds: 1.0
+
+  # clean variant: equal-RMS speakers, relative level U(-x, +x) dB
+  clean_rel_level_db: 2.5
+  # noisy variant: per-speaker gain + WHAM! noise SNR (w.r.t. speech sum)
+  noisy_gain_db_min: -6.0
+  noisy_gain_db_max: 6.0
+  snr_db_min: -5.0
+  snr_db_max: 10.0
+  # both: random overall loudness of the mixture
+  target_dbfs_min: -30.0
+  target_dbfs_max: -18.0
+
+  # Validation / test: pre-rendered Libri2Mix (mix_clean for clean, mix_both for noisy)
+  metadata_dir: D:/Datasets/Libri2Mix_clean_20260319/Libri2Mix/wav8k/min/metadata
+  val_split: dev
+  test_split: test
+  val_max_items: 1000                # per-epoch val (model selection) on a fixed random dev subset;
+                                    # all 3000 dev mixtures are scored with the PESQ/STOI epochs
+  quality_items: 300                # fixed random dev subset for PESQ/STOI
+
+  smoke:
+    epoch_size: 200
+    val_max_items: 40
+    full_val_max_items: 60
+    quality_items: 20
+
+training:
+  seed: 42
+  exp_root: exp/v2
+  epochs: 150
+  batch_size: 4
+  learning_rate: 2.5e-4
+  min_lr: 1.0e-6
+  warmup_steps: 2000
+  betas: [0.9, 0.999]
+  weight_decay: 0.01
+  grad_clip_norm: 5.0
+  amp_dtype: bf16
+  memory_cap_gb: 7.0                # allocator hard cap (card: 8 GB incl. desktop + CUDA context)
+  num_workers: 4
+  eval_loader_workers: 2
+  metric_workers: 8                 # CPU processes for PESQ/STOI
+  quality_every: 10                 # PESQ/STOI at epoch 1, every N epochs and the last epoch
+  pause_file_name: PAUSE
+
+  smoke:
+    epochs: 2
+    warmup_steps: 20
+    quality_every: 1

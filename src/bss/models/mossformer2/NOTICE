@@ -1,0 +1,7 @@
+The files in this directory (except __init__.py) are copied from ClearerVoice-Studio
+(https://github.com/modelscope/ClearerVoice-Studio, path clearvoice/clearvoice/models/mossformer2_ss/),
+Copyright (c) Alibaba / Tongyi Lab speech team (Shengkui Zhao et al.), licensed under the Apache License 2.0
+(full text in LICENSE). Modification: the unused `from torchinfo import summary` import was removed.
+
+MossFormer2 paper: S. Zhao et al., "MossFormer2: Combining Transformer and RNN-Free Recurrent Network
+for Enhanced Time-Domain Monaural Speech Separation", ICASSP 2024.

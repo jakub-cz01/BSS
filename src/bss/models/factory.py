@@ -21,10 +21,13 @@ def resolve_model_type(model_cfg: dict[str, Any]) -> str:
         "sepformer": "sepformer",
         "sepformer_tasnet": "sepformer",
         "sepformer-tasnet": "sepformer",
+        "mossformer2": "mossformer2",
+        "mossformer_2": "mossformer2",
+        "mossformer-2": "mossformer2",
     }
     canonical = aliases.get(model_type)
     if canonical is None:
-        supported = "convtasnet, dprnn, sepformer"
+        supported = "convtasnet, dprnn, sepformer, mossformer2"
         raise ValueError(f"Unsupported model.type='{model_type}'. Supported values: {supported}")
     return canonical
 
@@ -36,6 +39,7 @@ def model_label(config: dict[str, Any]) -> str:
         "convtasnet": "Conv-TasNet",
         "dprnn": "DPRNN-TasNet",
         "sepformer": "SepFormer (SpeechBrain)",
+        "mossformer2": "MossFormer2",
     }
     return labels[model_type]
 
@@ -71,8 +75,34 @@ def _ensure_speechbrain_torchaudio_compat() -> None:
         setattr(torchaudio, "list_audio_backends", lambda: ["soundfile"])
 
 
+def _enable_sdpa_for_speechbrain_mha() -> None:
+    """SpeechBrain's MultiheadAttention always calls nn.MultiheadAttention with
+    need_weights=True, which materialises every (L x L) attention matrix and
+    disables PyTorch's fused SDPA (flash / memory-efficient) kernels. SepFormer
+    never uses the returned weights, so request none: the output is the same,
+    only activation memory and runtime drop."""
+    from speechbrain.nnet import attention as sb_attention
+
+    cls = sb_attention.MultiheadAttention
+    if getattr(cls, "_bss_sdpa_patched", False):
+        return
+    original_forward = cls.forward
+
+    def forward(self, query, key, value, attn_mask=None, key_padding_mask=None,
+                return_attn_weights=True, pos_embs=None):
+        output = original_forward(
+            self, query, key, value, attn_mask=attn_mask, key_padding_mask=key_padding_mask,
+            return_attn_weights=False, pos_embs=pos_embs,
+        )
+        return (output, None) if return_attn_weights else output
+
+    cls.forward = forward
+    setattr(cls, "_bss_sdpa_patched", True)
+
+
 def _build_speechbrain_sepformer(model_kwargs: dict[str, Any]) -> nn.Module:
     _ensure_speechbrain_torchaudio_compat()
+    _enable_sdpa_for_speechbrain_mha()
 
     try:
         from speechbrain.lobes.models.dual_path import SepformerWrapper
@@ -125,4 +155,8 @@ def build_model(config: dict[str, Any]) -> nn.Module:
         return ConvTasNet(**model_kwargs)
     if model_type == "dprnn":
         return DPRNNTasNet(**model_kwargs)
+    if model_type == "mossformer2":
+        from .mossformer2 import MossFormer2Separator
+
+        return MossFormer2Separator(**model_kwargs)
     return _build_speechbrain_sepformer(model_kwargs)

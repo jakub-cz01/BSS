@@ -12,7 +12,6 @@ import sys
 import soundfile as sf
 import torch
 import torchaudio.functional as F
-import yaml
 from torch.utils.data import DataLoader
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +20,10 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from bss.data import Libri2MixEvalDataset
+from bss.data.libri2mix_eval import Libri2MixEval
+from bss.train.trainer import metadata_csv
+from bss.config import load_config
+from bss.inference import separate
 from bss.models import build_model, model_label
 from bss.viz import plot_spectrogram_comparison, plot_waveform_comparison
 
@@ -58,11 +61,24 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+class _V2EvalPairs(torch.utils.data.Dataset):
+    """Adapts Libri2MixEval (mix, sources, id) to the (mix, sources) pairs used below."""
+
+    def __init__(self, inner: Libri2MixEval) -> None:
+        self.inner = inner
+
+    def __len__(self) -> int:
+        return len(self.inner)
+
+    def __getitem__(self, index: int):
+        mix, src, _ = self.inner[index]
+        return mix, src
+
+
 def main() -> None:
     args = parse_args()
 
-    with open(args.config, "r", encoding="utf-8") as file:
-        config = yaml.safe_load(file)
+    config = load_config(args.config)
 
     print(f"Using model: {model_label(config)}")
 
@@ -71,15 +87,20 @@ def main() -> None:
 
     # Load model
     model = build_model(config).to(device)
-    checkpoint = torch.load(args.checkpoint, map_location=device)
-    model.load_state_dict(checkpoint["model_state"])
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    # v2 checkpoints store weights under "model", v1 (legacy) under "model_state".
+    model.load_state_dict(checkpoint["model"] if "model" in checkpoint else checkpoint["model_state"])
     model.eval()
 
     # Load evaluation dataset
-    dataset = Libri2MixEvalDataset(
-        manifest_path=config["data"]["test_manifest"],
-        sample_rate=sample_rate,
-    )
+    if "test_manifest" in config["data"]:  # legacy (v1) config
+        dataset = Libri2MixEvalDataset(
+            manifest_path=config["data"]["test_manifest"],
+            sample_rate=sample_rate,
+        )
+    else:  # v2 config: Libri2Mix test metadata matching the training condition
+        dataset = _V2EvalPairs(Libri2MixEval(metadata_csv(config["data"], config["data"].get("test_split", "test"),
+                                                          config["data"]["variant"])))
     loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
 
     output_dir = Path(args.output_dir)
@@ -98,7 +119,8 @@ def main() -> None:
             ref_sources = ref_sources.to(device)
 
             # Model inference
-            est_sources = model(mixture).cpu()
+            est_sources = separate(model, mixture, amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
+                                   sample_rate=sample_rate).cpu()
 
             # Align lengths
             max_len = min(est_sources.shape[-1], ref_sources.shape[-1], mixture.shape[-1])

@@ -1,0 +1,38 @@
+# Candidate model sizes for scripts/profile_vram.py.
+# Shared settings must match configs/v2/base.yaml (batch, segment, sample rate).
+common:
+  batch_size: 4
+  segment_seconds: 4.0
+  sample_rate: 8000
+  epoch_size: 13900
+  memory_cap_gb: 7.0
+  warmup_steps: 3
+  timed_steps: 5
+
+families:
+  convtasnet:
+    paper_B128_H512_R3: {type: convtasnet, n_src: 2, sample_rate: 8000, n_filters: 512, kernel_size: 16, stride: 8, n_blocks: 8, n_repeats: 3, bn_chan: 128, hid_chan: 512, skip_chan: 128, conv_kernel_size: 3, norm_type: gLN, mask_act: relu}
+    B128_H512_R4: {type: convtasnet, n_src: 2, sample_rate: 8000, n_filters: 512, kernel_size: 16, stride: 8, n_blocks: 8, n_repeats: 4, bn_chan: 128, hid_chan: 512, skip_chan: 128, conv_kernel_size: 3, norm_type: gLN, mask_act: relu}
+    B128_H640_R3: {type: convtasnet, n_src: 2, sample_rate: 8000, n_filters: 512, kernel_size: 16, stride: 8, n_blocks: 8, n_repeats: 3, bn_chan: 128, hid_chan: 640, skip_chan: 128, conv_kernel_size: 3, norm_type: gLN, mask_act: relu}
+    B160_H640_R3: {type: convtasnet, n_src: 2, sample_rate: 8000, n_filters: 512, kernel_size: 16, stride: 8, n_blocks: 8, n_repeats: 3, bn_chan: 160, hid_chan: 640, skip_chan: 160, conv_kernel_size: 3, norm_type: gLN, mask_act: relu}
+    B128_H576_R4: {type: convtasnet, n_src: 2, sample_rate: 8000, n_filters: 512, kernel_size: 16, stride: 8, n_blocks: 8, n_repeats: 4, bn_chan: 128, hid_chan: 576, skip_chan: 128, conv_kernel_size: 3, norm_type: gLN, mask_act: relu}
+  dprnn:
+    k16_h128_r6: {type: dprnn, n_src: 2, sample_rate: 8000, n_filters: 64, kernel_size: 16, stride: 8, bn_chan: 128, hid_size: 128, chunk_size: 100, n_repeats: 6, rnn_type: LSTM, bidirectional: true, norm_type: gLN, mask_act: sigmoid}
+    k8_h128_r6: {type: dprnn, n_src: 2, sample_rate: 8000, n_filters: 64, kernel_size: 8, stride: 4, bn_chan: 128, hid_size: 128, chunk_size: 100, n_repeats: 6, rnn_type: LSTM, bidirectional: true, norm_type: gLN, mask_act: sigmoid}
+    k8_h128_r8: {type: dprnn, n_src: 2, sample_rate: 8000, n_filters: 64, kernel_size: 8, stride: 4, bn_chan: 128, hid_size: 128, chunk_size: 100, n_repeats: 8, rnn_type: LSTM, bidirectional: true, norm_type: gLN, mask_act: sigmoid}
+    k8_h160_r6: {type: dprnn, n_src: 2, sample_rate: 8000, n_filters: 64, kernel_size: 8, stride: 4, bn_chan: 128, hid_size: 160, chunk_size: 100, n_repeats: 6, rnn_type: LSTM, bidirectional: true, norm_type: gLN, mask_act: sigmoid}
+    k8_h144_r7: {type: dprnn, n_src: 2, sample_rate: 8000, n_filters: 64, kernel_size: 8, stride: 4, bn_chan: 128, hid_size: 144, chunk_size: 100, n_repeats: 7, rnn_type: LSTM, bidirectional: true, norm_type: gLN, mask_act: sigmoid}
+    k8_f128_h128_r7: {type: dprnn, n_src: 2, sample_rate: 8000, n_filters: 128, kernel_size: 8, stride: 4, bn_chan: 128, hid_size: 128, chunk_size: 100, n_repeats: 7, rnn_type: LSTM, bidirectional: true, norm_type: gLN, mask_act: sigmoid}
+  sepformer:
+    paper_256_8x8_n2: {type: sepformer, n_src: 2, encoder_kernel_size: 16, encoder_in_nchannels: 1, encoder_out_nchannels: 256, masknet_chunksize: 250, masknet_numlayers: 2, masknet_norm: ln, masknet_useextralinearlayer: false, masknet_extraskipconnection: true, intra_numlayers: 8, inter_numlayers: 8, intra_nhead: 8, inter_nhead: 8, intra_dffn: 1024, inter_dffn: 1024, intra_use_positional: true, inter_use_positional: true, intra_norm_before: true, inter_norm_before: true}
+    d256_6x6_n1: {type: sepformer, n_src: 2, encoder_kernel_size: 16, encoder_in_nchannels: 1, encoder_out_nchannels: 256, masknet_chunksize: 250, masknet_numlayers: 1, masknet_norm: ln, masknet_useextralinearlayer: false, masknet_extraskipconnection: true, intra_numlayers: 6, inter_numlayers: 6, intra_nhead: 8, inter_nhead: 8, intra_dffn: 1024, inter_dffn: 1024, intra_use_positional: true, inter_use_positional: true, intra_norm_before: true, inter_norm_before: true}
+    d256_5x5_n1: {type: sepformer, n_src: 2, encoder_kernel_size: 16, encoder_in_nchannels: 1, encoder_out_nchannels: 256, masknet_chunksize: 250, masknet_numlayers: 1, masknet_norm: ln, masknet_useextralinearlayer: false, masknet_extraskipconnection: true, intra_numlayers: 5, inter_numlayers: 5, intra_nhead: 8, inter_nhead: 8, intra_dffn: 1024, inter_dffn: 1024, intra_use_positional: true, inter_use_positional: true, intra_norm_before: true, inter_norm_before: true}
+    d256_4x4_n1: {type: sepformer, n_src: 2, encoder_kernel_size: 16, encoder_in_nchannels: 1, encoder_out_nchannels: 256, masknet_chunksize: 250, masknet_numlayers: 1, masknet_norm: ln, masknet_useextralinearlayer: false, masknet_extraskipconnection: true, intra_numlayers: 4, inter_numlayers: 4, intra_nhead: 8, inter_nhead: 8, intra_dffn: 1024, inter_dffn: 1024, intra_use_positional: true, inter_use_positional: true, intra_norm_before: true, inter_norm_before: true}
+    d192_4x4_n2: {type: sepformer, n_src: 2, encoder_kernel_size: 16, encoder_in_nchannels: 1, encoder_out_nchannels: 192, masknet_chunksize: 250, masknet_numlayers: 2, masknet_norm: ln, masknet_useextralinearlayer: false, masknet_extraskipconnection: true, intra_numlayers: 4, inter_numlayers: 4, intra_nhead: 6, inter_nhead: 6, intra_dffn: 768, inter_dffn: 768, intra_use_positional: true, inter_use_positional: true, intra_norm_before: true, inter_norm_before: true}
+    d192_8x8_n1: {type: sepformer, n_src: 2, encoder_kernel_size: 16, encoder_in_nchannels: 1, encoder_out_nchannels: 192, masknet_chunksize: 250, masknet_numlayers: 1, masknet_norm: ln, masknet_useextralinearlayer: false, masknet_extraskipconnection: true, intra_numlayers: 8, inter_numlayers: 8, intra_nhead: 6, inter_nhead: 6, intra_dffn: 768, inter_dffn: 768, intra_use_positional: true, inter_use_positional: true, intra_norm_before: true, inter_norm_before: true}
+  mossformer2:
+    paper_512_24: {type: mossformer2, n_src: 2, encoder_kernel_size: 16, encoder_embedding_dim: 512, mossformer_sequence_dim: 512, num_mossformer_layer: 24}
+    d256_8: {type: mossformer2, n_src: 2, encoder_kernel_size: 16, encoder_embedding_dim: 256, mossformer_sequence_dim: 256, num_mossformer_layer: 8}
+    d256_9: {type: mossformer2, n_src: 2, encoder_kernel_size: 16, encoder_embedding_dim: 256, mossformer_sequence_dim: 256, num_mossformer_layer: 9}
+    d320_6: {type: mossformer2, n_src: 2, encoder_kernel_size: 16, encoder_embedding_dim: 320, mossformer_sequence_dim: 320, num_mossformer_layer: 6}
+    d192_11: {type: mossformer2, n_src: 2, encoder_kernel_size: 16, encoder_embedding_dim: 192, mossformer_sequence_dim: 192, num_mossformer_layer: 11}

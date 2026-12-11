@@ -1,0 +1,13 @@
+# mossformer2 / clean. Model size chosen by scripts/profile_vram.py (candidate 'd256_8'):
+# 7.517 M params, peak reserved VRAM 5.633 GB at batch 4 x 4 s, bf16.
+base: base.yaml
+run_name: mossformer2_clean
+data:
+  variant: clean
+model:
+  type: mossformer2
+  n_src: 2
+  encoder_kernel_size: 16
+  encoder_embedding_dim: 256
+  mossformer_sequence_dim: 256
+  num_mossformer_layer: 8

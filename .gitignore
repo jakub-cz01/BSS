@@ -32,6 +32,15 @@ Desktop.ini
 exp/**/last.pt
 exp/backups/
 exp/smoke_*/
+exp/v2/smoke/
+# Half-written files from atomic saves (only left behind if a process dies mid-write)
+exp/**/*.tmp
+# Pause flags (scripts/run_all.py, src/bss/train/trainer.py)
+exp/**/PAUSE
+exp/**/PAUSE_ALL
+# Console logs: mostly progress-bar noise; every number in them is also in
+# metrics.json / quality_metrics.json / test_metrics.json, which ARE tracked.
+exp/**/*.log
 runs/
 wandb/
 lightning_logs/
@@ -40,6 +49,13 @@ lightning_logs/
 # CSVs produced by scripts/prepare_librimix.py contain absolute, machine-local
 # paths (e.g. D:/Datasets/...) - regenerate them locally instead of committing.
 data/manifests/
+
+# --- Cloud credentials (scripts/gcp) ---
+# gcloud keeps its own credentials outside the repo; this only guards against
+# a downloaded service-account key landing here by accident.
+*service-account*.json
+*-credentials.json
+gcp-key*.json
 
 # --- External tools ---
 # LibriMix is cloned separately by each user (see README setup instructions).

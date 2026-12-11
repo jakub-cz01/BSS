@@ -1,27 +1,44 @@
+"""Training loop for the v2 experiments (configs/v2/*.yaml).
+
+* Training data: dynamic LibriSpeech(+WHAM!) mixing (`bss.data.dynamic_mix`).
+* Validation: full-length Libri2Mix dev utterances, batch 1, per-utterance mean
+  SI-SDR / SI-SDRi every epoch; model selection on val SI-SDRi.
+* Quality evaluation (PESQ-NB, STOI, ESTOI, SDRi, SI-SDRi) on a fixed random
+  dev subset at epoch 1, every `quality_every` epochs and at the last epoch,
+  written to `quality_metrics.json`.
+* bf16 autocast (no GradScaler needed), PIT neg-SI-SDR loss in fp32, AdamW,
+  linear warmup + cosine decay per optimizer step, gradient clipping.
+* Resumable at any step: a `PAUSE` file in the run directory (or Ctrl+C) saves
+  `last.pt` including the position inside the epoch; `--resume` continues
+  exactly there (the data stream is a pure function of seed/epoch/index).
+"""
+
 from __future__ import annotations
 
 import json
+import math
+import os
 import random
+import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import yaml
-from asteroid.losses import PITLossWrapper
-from torch import nn
-from torch.cuda.amp import GradScaler
-from torch.optim import AdamW
 from torch.utils.data import DataLoader
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
-from bss.data import Libri2MixDynamicNoisyDataset, Libri2MixEvalDataset
-from bss.models import build_model, model_label
+from ..config import apply_overrides, load_config
+from ..data.dynamic_mix import DynamicMixConfig, DynamicMixDataset, EpochIndexSampler
+from ..data.libri2mix_eval import Libri2MixEval, collate_single
+from ..inference import evaluate_loader
+from ..losses import build_pit_loss, pit_neg_sisdr
+from ..metrics import summarize
+from ..models.factory import build_model, model_label, resolve_model_type
 
 
+# --------------------------------------------------------------------------- utils
 def _seed_everything(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -29,446 +46,360 @@ def _seed_everything(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
-def _to_device(batch: tuple[torch.Tensor, torch.Tensor], device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    mixture, sources = batch
-    return mixture.to(device, non_blocking=True), sources.to(device, non_blocking=True)
+def _atomic_json(path: Path, obj: Any) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
 
 
-def _align_est_ref(est_sources: torch.Tensor, ref_sources: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    target_len = min(est_sources.shape[-1], ref_sources.shape[-1])
-    return est_sources[..., :target_len], ref_sources[..., :target_len]
+def _atomic_torch_save(path: Path, obj: Any) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
 
 
-def _pairwise_neg_sisdr_eps(
-    est_sources: torch.Tensor,
-    ref_sources: torch.Tensor,
-    eps: float,
-) -> torch.Tensor:
-    # Pairwise (est_i vs ref_j) negative SI-SDR matrix; PITLossWrapper picks the
-    # speaker permutation that minimizes total loss, so channel order doesn't matter.
-    est = est_sources.unsqueeze(2)
-    ref = ref_sources.unsqueeze(1)
-
-    ref_energy = torch.sum(ref * ref, dim=-1, keepdim=True) + eps
-    proj = (torch.sum(est * ref, dim=-1, keepdim=True) * ref) / ref_energy
-    noise = est - proj
-
-    proj_energy = torch.sum(proj * proj, dim=-1) + eps
-    noise_energy = torch.sum(noise * noise, dim=-1) + eps
-
-    sisdr = 10.0 * torch.log10(proj_energy / noise_energy + eps)
-    return -sisdr
+def metadata_csv(data_cfg: dict, split: str, condition: str) -> str:
+    """Libri2Mix metadata for `split` (dev/test) and condition (clean -> mix_clean,
+    noisy -> mix_both)."""
+    mix_type = "mix_clean" if condition == "clean" else "mix_both"
+    return str(Path(data_cfg["metadata_dir"]) / f"mixture_{split}_{mix_type}.csv")
 
 
-def _collate_trim_to_shortest(
-    batch: list[tuple[torch.Tensor, torch.Tensor]],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    # Eval samples have variable length; trim the batch to its shortest item
-    # instead of padding, since SI-SDR is sensitive to padded silence.
-    min_len = min(item[0].shape[-1] for item in batch)
-    mixtures = torch.stack([item[0][..., :min_len] for item in batch], dim=0)
-    sources = torch.stack([item[1][..., :min_len] for item in batch], dim=0)
-    return mixtures, sources
+def _lr_lambda(warmup: int, total: int, min_ratio: float):
+    def fn(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = min(1.0, (step - warmup) / max(1, total - warmup))
+        return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return fn
 
 
-def _make_dataloaders(config: dict[str, Any]) -> tuple[DataLoader, DataLoader]:
-    data_cfg = config["data"]
-    train_cfg = config["training"]
-
-    train_dataset = Libri2MixDynamicNoisyDataset(
-        manifest_path=data_cfg["train_manifest"],
-        sample_rate=data_cfg["sample_rate"],
-        segment_seconds=data_cfg["segment_seconds"],
-        snr_db_min=data_cfg["snr_db_min"],
-        snr_db_max=data_cfg["snr_db_max"],
-        source_gain_db_min=data_cfg["source_gain_db_min"],
-        source_gain_db_max=data_cfg["source_gain_db_max"],
-        target_dbfs_min=data_cfg["target_dbfs_min"],
-        target_dbfs_max=data_cfg["target_dbfs_max"],
-        use_manifest_noise=data_cfg["use_manifest_noise"],
-        extra_noise_dir=data_cfg.get("extra_noise_dir"),
-        musan_noise_dir=data_cfg.get("musan_noise_dir"),
-        musan_mix_probability=float(data_cfg.get("musan_mix_probability", 0.0)),
-        musan_num_noises_min=int(data_cfg.get("musan_num_noises_min", 1)),
-        musan_num_noises_max=int(data_cfg.get("musan_num_noises_max", 2)),
-        training=True,
-    )
-
-    val_dataset = Libri2MixEvalDataset(
-        manifest_path=data_cfg["val_manifest"],
-        sample_rate=data_cfg["sample_rate"],
-    )
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=train_cfg["batch_size"],
-        shuffle=True,
-        num_workers=train_cfg["num_workers"],
-        pin_memory=train_cfg["pin_memory"],
-        drop_last=True,
-        persistent_workers=train_cfg["num_workers"] > 0,
-    )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=int(train_cfg.get("validation_batch_size", 1)),
-        shuffle=False,
-        num_workers=max(1, train_cfg["num_workers"] // 2),
-        pin_memory=train_cfg["pin_memory"],
-        persistent_workers=train_cfg["num_workers"] > 0,
-        collate_fn=_collate_trim_to_shortest,
-    )
-    return train_loader, val_loader
+def _amp_dtype(name: str | None) -> torch.dtype | None:
+    return {"bf16": torch.bfloat16, "fp16": torch.float16, None: None, "none": None}[name]
 
 
-def _run_validation(
-    model: nn.Module,
-    loader: DataLoader,
-    criterion: PITLossWrapper,
-    device: torch.device,
-    use_amp: bool,
-) -> float:
-    model.eval()
-    running_loss = 0.0
-    count = 0
-    with torch.no_grad():
-        for batch in tqdm(loader, desc="Validation", leave=False):
-            mixture, sources = _to_device(batch, device)
-            with torch.autocast(device_type=device.type, enabled=use_amp):
-                estimates = model(mixture)
-                estimates, sources = _align_est_ref(estimates, sources)
-            loss = criterion(estimates.float(), sources.float())
-            if not torch.isfinite(loss):
-                continue
-            running_loss += float(loss.item())
-            count += 1
-    if count == 0:
-        return float("inf")
-    return running_loss / count
+# --------------------------------------------------------------------------- main
+def train_model(
+    config_path: str,
+    resume: bool = False,
+    smoke: bool = False,
+    overrides: list[str] | None = None,
+) -> Path:
+    """Train one run. `smoke=True` shrinks epochs/data for a pipeline check
+    (writes to <exp_root>/smoke/<run_name>)."""
+    cfg = apply_overrides(load_config(config_path), overrides or [])
+    data_cfg, train_cfg, model_cfg = cfg["data"], cfg["training"], cfg["model"]
+    if smoke:
+        smoke_cfg = train_cfg.get("smoke", {})
+        train_cfg = {**train_cfg, **smoke_cfg}
+        data_cfg = {**data_cfg, **cfg["data"].get("smoke", {})}
 
-
-def _plot_training_sisnr(metrics: list[dict[str, float]], output_path: Path, model_label: str) -> None:
-    if not metrics:
-        return
-
-    try:
-        epochs = [int(m["epoch"]) for m in metrics]
-        train_sisnr = [-float(m["train_loss"]) for m in metrics]
-        val_sisnr = [-float(m["val_loss"]) for m in metrics]
-
-        plt.figure(figsize=(10, 5))
-        plt.plot(epochs, train_sisnr, label="Train SI-SNR (dB)", linewidth=2)
-        plt.plot(epochs, val_sisnr, label="Val SI-SNR (dB)", linewidth=2)
-        plt.xlabel("Epoka")
-        plt.ylabel("SI-SNR [dB]")
-        plt.title(f"{model_label}: SI-SNR wg epoki")
-        plt.grid(True, alpha=0.3)
-        plt.legend()
-        plt.tight_layout()
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(output_path, dpi=150)
-        plt.close()
-    except Exception as error:
-        print(f"Warning: plot generation failed: {error}")
-
-
-def _save_last_checkpoint(
-    path: Path,
-    *,
-    epoch: int,
-    model: nn.Module,
-    optimizer: AdamW,
-    scheduler: torch.optim.lr_scheduler.ReduceLROnPlateau,
-    scaler: GradScaler,
-    config: dict[str, Any],
-    val_loss: float,
-    best_val: float,
-    epochs_without_improvement: int,
-) -> None:
-    torch.save(
-        {
-            "epoch": epoch,
-            "model_state": model.state_dict(),
-            "optimizer_state": optimizer.state_dict(),
-            "scheduler_state": scheduler.state_dict(),
-            "scaler_state": scaler.state_dict(),
-            "config": config,
-            "val_loss": val_loss,
-            "best_val": best_val,
-            "epochs_without_improvement": epochs_without_improvement,
-        },
-        path,
-    )
-
-
-def _get_vram_percent(device: torch.device, mode: str = "allocated") -> float:
-    if device.type != "cuda":
-        return 0.0
-    total_mem = float(torch.cuda.get_device_properties(device).total_memory)
-    used = float(torch.cuda.memory_allocated(device))
-    if mode == "reserved":
-        used = float(torch.cuda.memory_reserved(device))
-    if total_mem <= 0:
-        return 0.0
-    return 100.0 * used / total_mem
-
-
-def _maybe_trim_cuda_cache(device: torch.device, step: int, train_cfg: dict[str, Any]) -> None:
-    if device.type != "cuda":
-        return
-    interval = int(train_cfg.get("cuda_cache_trim_interval_steps", 0))
-    if interval <= 0 or step % interval != 0:
-        return
-    threshold = float(train_cfg.get("cuda_cache_trim_threshold_pct", 94.0))
-    if _get_vram_percent(device, mode="reserved") >= threshold:
-        torch.cuda.empty_cache()
-
-
-def _pause_signal_path(train_cfg: dict[str, Any], exp_dir: Path) -> Path:
-    # Dropping a file named PAUSE (default) into exp_dir lets you stop training
-    # gracefully after the current batch, without killing the process.
-    pause_file_name = str(train_cfg.get("pause_file_name", "PAUSE"))
-    return exp_dir / pause_file_name
-
-
-def train_model(config_path: str, resume: bool = False) -> None:
-    with open(config_path, "r", encoding="utf-8") as file:
-        config = yaml.safe_load(file)
-
-    _seed_everything(config["training"]["seed"])
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    train_loader, val_loader = _make_dataloaders(config)
-
-    model = build_model(config).to(device)
-    current_model_label = model_label(config)
-    print(f"Training model: {current_model_label}")
-    loss_eps = float(config["training"].get("loss_eps", 1e-8))
-    criterion = PITLossWrapper(
-        lambda est, ref: _pairwise_neg_sisdr_eps(est, ref, loss_eps),
-        pit_from="pw_mtx",
-    )
-
-    train_cfg = config["training"]
-    optimizer = AdamW(model.parameters(), lr=train_cfg["learning_rate"], weight_decay=train_cfg["weight_decay"])
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer,
-        mode="min",
-        factor=train_cfg["lr_reduce_factor"],
-        patience=train_cfg["lr_patience_epochs"],
-    )
-
-    scaler = GradScaler(enabled=train_cfg["use_amp"] and device.type == "cuda")
-
-    exp_dir = Path(train_cfg["exp_dir"]) 
+    run_name = cfg["run_name"]
+    exp_dir = Path(train_cfg["exp_root"]) / ("smoke" if smoke else "") / run_name
     exp_dir.mkdir(parents=True, exist_ok=True)
-    best_ckpt = exp_dir / "best.pt"
-    last_ckpt = exp_dir / "last.pt"
-    metrics_path = exp_dir / "metrics.json"
-    plot_path = exp_dir / "sisnr_by_epoch.png"
-    pause_path = _pause_signal_path(train_cfg, exp_dir)
+    variant = data_cfg["variant"]
+    sr = int(data_cfg["sample_rate"])
+    seed = int(train_cfg["seed"])
+    _seed_everything(seed)
 
-    best_val = float("inf")
-    epochs_without_improvement = 0
-    metrics: list[dict[str, float]] = []
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU required")
+    device = torch.device("cuda")
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    total_mem = torch.cuda.get_device_properties(0).total_memory
+    cap_gb = float(train_cfg.get("memory_cap_gb", 7.0))
+    # Hard allocator cap: on Windows/WDDM an over-allocation would otherwise
+    # silently spill into shared system RAM instead of failing.
+    torch.cuda.set_per_process_memory_fraction(min(1.0, cap_gb * 1024**3 / total_mem))
+    amp_dtype = _amp_dtype(train_cfg.get("amp_dtype", "bf16"))
 
-    start_epoch = 1
-    if resume and last_ckpt.exists():
-        ckpt = torch.load(last_ckpt, map_location=device)
-        model.load_state_dict(ckpt["model_state"])
-
-        if "optimizer_state" in ckpt:
-            optimizer.load_state_dict(ckpt["optimizer_state"])
-        if "scheduler_state" in ckpt:
-            scheduler.load_state_dict(ckpt["scheduler_state"])
-        if "scaler_state" in ckpt:
-            scaler.load_state_dict(ckpt["scaler_state"])
-
-        start_epoch = int(ckpt.get("epoch", 0)) + 1
-        best_val = float(ckpt.get("best_val", ckpt.get("val_loss", best_val)))
-        epochs_without_improvement = int(ckpt.get("epochs_without_improvement", 0))
-
-        if metrics_path.exists():
-            with open(metrics_path, "r", encoding="utf-8") as file:
-                loaded_metrics = json.load(file)
-            metrics = [
-                {
-                    "epoch": float(item["epoch"]),
-                    "train_loss": float(item["train_loss"]),
-                    "val_loss": float(item["val_loss"]),
-                    "lr": float(item["lr"]),
-                }
-                for item in loaded_metrics
-            ]
-
-        print(f"Resuming from epoch {start_epoch} (best val loss: {best_val:.4f})")
-
-    if metrics:
-        _plot_training_sisnr(metrics, plot_path, current_model_label)
-
-    paused = False
-    last_completed_epoch = start_epoch - 1
-    try:
-        for epoch in range(start_epoch, train_cfg["epochs"] + 1):
-            model.train()
-            running_train_loss = 0.0
-            train_steps = 0
-            skipped_steps = 0
-            optimizer.zero_grad(set_to_none=True)
-
-            progress = tqdm(train_loader, desc=f"Epoch {epoch}/{train_cfg['epochs']}")
-            total_steps = max(len(train_loader), 1)
-            pause_requested = False
-
-            for step, batch in enumerate(progress, start=1):
-                if pause_path.exists():
-                    pause_requested = True
-                    try:
-                        pause_path.unlink()
-                    except OSError:
-                        pass
-                    print("Pause requested via signal file. Stopping after current batch.")
-
-                mixture, sources = _to_device(batch, device)
-
-                with torch.autocast(device_type=device.type, enabled=train_cfg["use_amp"] and device.type == "cuda"):
-                    estimates = model(mixture)
-                    estimates, sources = _align_est_ref(estimates, sources)
-                raw_loss = criterion(estimates.float(), sources.float())
-
-                if not torch.isfinite(raw_loss):
-                    skipped_steps += 1
-                    optimizer.zero_grad(set_to_none=True)
-                    continue
-
-                loss = raw_loss / train_cfg["grad_accum_steps"]
-
-                scaler.scale(loss).backward()
-
-                if step % train_cfg["grad_accum_steps"] == 0:
-                    scaler.unscale_(optimizer)
-
-                    if train_cfg["grad_clip_norm"] > 0:
-                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), train_cfg["grad_clip_norm"])
-                        if not torch.isfinite(grad_norm):
-                            # A non-finite gradient norm means the AMP scaler produced
-                            # garbage this step; skip the update rather than corrupt the model.
-                            skipped_steps += 1
-                            optimizer.zero_grad(set_to_none=True)
-                            scaler.update()
-                            continue
-
-                    scaler.step(optimizer)
-                    scaler.update()
-
-                    optimizer.zero_grad(set_to_none=True)
-
-                _maybe_trim_cuda_cache(device, step, train_cfg)
-
-                running_train_loss += float(raw_loss.item())
-                train_steps += 1
-
-                epoch_progress = 100.0 * step / total_steps
-                postfix = {
-                    "train_loss": running_train_loss / max(train_steps, 1),
-                    "epoch_%": f"{epoch_progress:.1f}",
-                    "skipped": skipped_steps,
-                }
-                if device.type == "cuda":
-                    postfix["vram_%"] = f"{_get_vram_percent(device, mode='allocated'):.1f}"
-                    postfix["vram_res%"] = f"{_get_vram_percent(device, mode='reserved'):.1f}"
-                progress.set_postfix(postfix)
-
-                if pause_requested:
-                    break
-
-            if pause_requested:
-                _save_last_checkpoint(
-                    last_ckpt,
-                    epoch=epoch - 1,
-                    model=model,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    scaler=scaler,
-                    config=config,
-                    val_loss=metrics[-1]["val_loss"] if metrics else best_val,
-                    best_val=best_val,
-                    epochs_without_improvement=epochs_without_improvement,
-                )
-                paused = True
-                break
-
-            val_loss = _run_validation(
-                model=model,
-                loader=val_loader,
-                criterion=criterion,
-                device=device,
-                use_amp=train_cfg["use_amp"] and device.type == "cuda",
-            )
-            scheduler.step(val_loss)
-
-            epoch_metrics = {
-                "epoch": float(epoch),
-                "train_loss": running_train_loss / max(train_steps, 1),
-                "val_loss": val_loss,
-                "lr": optimizer.param_groups[0]["lr"],
-            }
-            metrics.append(epoch_metrics)
-
-            if val_loss < best_val:
-                best_val = val_loss
-                epochs_without_improvement = 0
-                torch.save(
-                    {
-                        "epoch": epoch,
-                        "model_state": model.state_dict(),
-                        "config": config,
-                        "val_loss": val_loss,
-                    },
-                    best_ckpt,
-                )
-            else:
-                epochs_without_improvement += 1
-
-            _save_last_checkpoint(
-                last_ckpt,
-                epoch=epoch,
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                scaler=scaler,
-                config=config,
-                val_loss=val_loss,
-                best_val=best_val,
-                epochs_without_improvement=epochs_without_improvement,
-            )
-            last_completed_epoch = epoch
-
-            with open(metrics_path, "w", encoding="utf-8") as file:
-                json.dump(metrics, file, indent=2)
-
-            _plot_training_sisnr(metrics, plot_path, current_model_label)
-
-            if epochs_without_improvement >= train_cfg["early_stopping_patience_epochs"]:
-                print(f"Early stopping at epoch {epoch}.")
-                break
-    except KeyboardInterrupt:
-        print("KeyboardInterrupt received. Saving last checkpoint and exiting.")
-        _save_last_checkpoint(
-            last_ckpt,
-            epoch=max(last_completed_epoch, 0),
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            scaler=scaler,
-            config=config,
-            val_loss=metrics[-1]["val_loss"] if metrics else best_val,
-            best_val=best_val,
-            epochs_without_improvement=epochs_without_improvement,
+    # ---------------------------------------------------------------- data
+    train_set = DynamicMixDataset(
+        DynamicMixConfig(
+            speech_index=data_cfg["speech_index"],
+            noise_index=data_cfg.get("noise_index"),
+            variant=variant,
+            sample_rate=sr,
+            segment_seconds=float(data_cfg["segment_seconds"]),
+            epoch_size=int(data_cfg["epoch_size"]),
+            seed=seed,
+            min_utterance_seconds=float(data_cfg.get("min_utterance_seconds", 1.0)),
+            clean_rel_level_db=float(data_cfg.get("clean_rel_level_db", 2.5)),
+            noisy_gain_db_min=float(data_cfg.get("noisy_gain_db_min", -6.0)),
+            noisy_gain_db_max=float(data_cfg.get("noisy_gain_db_max", 6.0)),
+            snr_db_min=float(data_cfg.get("snr_db_min", -5.0)),
+            snr_db_max=float(data_cfg.get("snr_db_max", 10.0)),
+            target_dbfs_min=float(data_cfg.get("target_dbfs_min", -30.0)),
+            target_dbfs_max=float(data_cfg.get("target_dbfs_max", -18.0)),
         )
-        paused = True
+    )
+    batch_size = int(train_cfg["batch_size"])
+    sampler = EpochIndexSampler(len(train_set))
+    num_workers = int(train_cfg.get("num_workers", 4))
+    train_loader = DataLoader(
+        train_set,
+        batch_size=batch_size,
+        sampler=sampler,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=True,
+        persistent_workers=num_workers > 0,
+        prefetch_factor=4 if num_workers > 0 else None,
+    )
+    steps_per_epoch = len(train_set) // batch_size
 
-    if paused:
-        print(f"Training paused. Resume with: python scripts/train.py --config {config_path} --resume")
-        return
+    val_csv = metadata_csv(data_cfg, data_cfg.get("val_split", "dev"), variant)
+    # Per-epoch validation (model selection): fixed random dev subset.
+    val_set = Libri2MixEval(val_csv, max_items=data_cfg.get("val_max_items"), subset_seed=seed + 1)
+    # Full dev set, scored together with PESQ/STOI every `quality_every` epochs.
+    full_val_set = Libri2MixEval(val_csv, max_items=data_cfg.get("full_val_max_items"))
+    quality_set = Libri2MixEval(val_csv, max_items=int(data_cfg.get("quality_items", 300)), subset_seed=seed)
+    eval_workers = int(train_cfg.get("eval_loader_workers", 2))
 
-    print(f"Training completed. Best validation loss: {best_val:.4f}")
+    def _eval_loader(ds):
+        return DataLoader(ds, batch_size=1, shuffle=False, num_workers=eval_workers, collate_fn=collate_single)
+
+    val_loader, quality_loader = _eval_loader(val_set), _eval_loader(quality_set)
+    full_val_loader = _eval_loader(full_val_set)
+
+    # ---------------------------------------------------------------- model / optim
+    model = build_model({"model": model_cfg}).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    epochs = int(train_cfg["epochs"])
+    total_steps = epochs * steps_per_epoch
+    lr = float(train_cfg["learning_rate"])
+    beta1, beta2 = (float(b) for b in train_cfg.get("betas", (0.9, 0.999)))
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=lr,
+        betas=(beta1, beta2),
+        weight_decay=float(train_cfg.get("weight_decay", 0.0)),
+    )
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        _lr_lambda(int(train_cfg.get("warmup_steps", 0)), total_steps, float(train_cfg.get("min_lr", 0.0)) / lr),
+    )
+    loss_fn = build_pit_loss()
+    clip = float(train_cfg.get("grad_clip_norm", 5.0))
+
+    # ---------------------------------------------------------------- state / resume
+    metrics_path = exp_dir / "metrics.json"
+    quality_path = exp_dir / "quality_metrics.json"
+    last_path, best_path = exp_dir / "last.pt", exp_dir / "best.pt"
+    pause_file = exp_dir / train_cfg.get("pause_file_name", "PAUSE")
+    # Pauses every run of the experiment at once (created by the user, removed by run_all.py).
+    pause_all_file = Path(train_cfg["exp_root"]) / ("smoke" if smoke else "") / "PAUSE_ALL"
+
+    state = {
+        "epoch": 1,
+        "step_in_epoch": 0,
+        "global_step": 0,
+        "best_val_si_sdri": -float("inf"),
+        "best_epoch": None,
+        "loss_sum": 0.0,
+        "loss_count": 0,
+        "skipped_steps": 0,
+        "epoch_train_seconds": 0.0,
+    }
+    metrics = {
+        "run_name": run_name,
+        "model": model_label({"model": model_cfg}),
+        "model_type": resolve_model_type(model_cfg),
+        "variant": variant,
+        "params_m": round(n_params / 1e6, 3),
+        "steps_per_epoch": steps_per_epoch,
+        "val_metadata": val_csv,
+        "status": "running",
+        "config": cfg,
+        "epochs": [],
+    }
+    quality = {
+        "run_name": run_name,
+        "variant": variant,
+        "subset": {"metadata": val_csv, "n": len(quality_set), "seed": seed,
+                   "ids": [r["mixture_ID"] for r in quality_set.rows]},
+        "metrics_note": "pesq_nb: ITU-T P.862 narrow-band (8 kHz); stoi/estoi: pystoi; sdr: BSS-eval style "
+                        "(torchmetrics, 512-tap); *_i: improvement over the unprocessed mixture; means over "
+                        "utterances, each utterance averaged over its 2 sources (PIT-aligned).",
+        "baseline_mixture": None,
+        "evaluations": [],
+    }
+
+    if resume and last_path.exists():
+        ckpt = torch.load(last_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        scheduler.load_state_dict(ckpt["scheduler"])
+        state.update(ckpt["state"])
+        if metrics_path.exists():
+            metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+            metrics["epochs"] = [e for e in metrics["epochs"] if e["epoch"] < state["epoch"]]
+            metrics["status"] = "running"
+        if quality_path.exists():
+            quality = json.loads(quality_path.read_text(encoding="utf-8"))
+            quality["evaluations"] = [e for e in quality["evaluations"] if e["epoch"] < state["epoch"]]
+        print(f"[{run_name}] resumed at epoch {state['epoch']} step {state['step_in_epoch']}/{steps_per_epoch}")
+    elif not resume and last_path.exists():
+        raise FileExistsError(f"{last_path} exists; pass --resume or remove the run directory")
+
+    (exp_dir / "config_resolved.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    def save_last() -> None:
+        _atomic_torch_save(
+            last_path,
+            {
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "state": state,
+                "config": cfg,
+            },
+        )
+
+    quality_every = int(train_cfg.get("quality_every", 10))
+    pool = ProcessPoolExecutor(max_workers=int(train_cfg.get("metric_workers", 8)))
+    interactive = os.isatty(2)
+
+    try:
+        while state["epoch"] <= epochs:
+            epoch = state["epoch"]
+            sampler.set_epoch(epoch, start=state["step_in_epoch"] * batch_size)
+            model.train()
+            torch.cuda.reset_peak_memory_stats()
+            t_start = time.perf_counter()
+            bar = tqdm(
+                train_loader,
+                total=steps_per_epoch,
+                initial=state["step_in_epoch"],
+                desc=f"{run_name} ep {epoch}/{epochs}",
+                dynamic_ncols=True,
+                mininterval=1.0 if interactive else 60.0,
+            )
+            paused = False
+            for mix, src in bar:
+                if pause_file.exists() or pause_all_file.exists():
+                    paused = True
+                    break
+                mix = mix.to(device, non_blocking=True)
+                src = src.to(device, non_blocking=True)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+                    est = model(mix)
+                loss = pit_neg_sisdr(loss_fn, est, src)
+                if not torch.isfinite(loss):
+                    state["skipped_steps"] += 1
+                else:
+                    loss.backward()
+                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip)
+                    if torch.isfinite(grad_norm):
+                        optimizer.step()
+                        state["loss_sum"] += loss.item()
+                        state["loss_count"] += 1
+                    else:
+                        state["skipped_steps"] += 1
+                # The schedule follows data position, not successful updates, so a
+                # skipped step never shifts the LR curve.
+                scheduler.step()
+                state["step_in_epoch"] += 1
+                state["global_step"] += 1
+                if state["step_in_epoch"] % 50 == 0:
+                    bar.set_postfix(
+                        loss=f"{state['loss_sum'] / max(1, state['loss_count']):.3f}",
+                        lr=f"{scheduler.get_last_lr()[0]:.2e}",
+                        vram=f"{torch.cuda.max_memory_reserved() / 1024**3:.2f}G",
+                        # In a log file (non-TTY) only tqdm's periodic refresh may print,
+                        # otherwise every postfix update repeats a stale step counter.
+                        refresh=interactive,
+                    )
+            bar.close()
+            state["epoch_train_seconds"] += time.perf_counter() - t_start
+            peak_train_mb = torch.cuda.max_memory_reserved() / 1024**2
+            if paused:
+                save_last()
+                pause_file.unlink(missing_ok=True)
+                print(f"[{run_name}] paused at epoch {epoch} step {state['step_in_epoch']}; saved {last_path}")
+                return exp_dir
+
+            # ------------------------------------------------ validation
+            t_val = time.perf_counter()
+            val_rows = evaluate_loader(model, val_loader, device, sr, amp_dtype=amp_dtype)
+            val = summarize(val_rows)
+            entry = {
+                "epoch": epoch,
+                "train_loss": state["loss_sum"] / max(1, state["loss_count"]),
+                "train_si_sdr": -state["loss_sum"] / max(1, state["loss_count"]),
+                "val_si_sdr": val["si_sdr"]["mean"],
+                "val_si_sdri": val["si_sdri"]["mean"],
+                "val_n": val["si_sdri"]["n"],
+                "lr_end": scheduler.get_last_lr()[0],
+                "skipped_steps": state["skipped_steps"],
+                "epoch_train_s": round(state["epoch_train_seconds"], 1),
+                "val_s": round(time.perf_counter() - t_val, 1),
+                "peak_vram_train_mb": round(peak_train_mb, 1),
+                "peak_vram_total_mb": round(torch.cuda.max_memory_reserved() / 1024**2, 1),
+            }
+
+            # ------------------------------------------------ quality (PESQ/STOI)
+            if epoch == 1 or epoch == epochs or epoch % quality_every == 0:
+                t_q = time.perf_counter()
+                q_rows = evaluate_loader(
+                    model, quality_loader, device, sr, with_sdr=True, with_perceptual=True,
+                    with_mixture_perceptual=quality["baseline_mixture"] is None, pool=pool, amp_dtype=amp_dtype,
+                )
+                q = summarize(q_rows)
+                if quality["baseline_mixture"] is None:
+                    quality["baseline_mixture"] = {
+                        k[len("mix_"):]: q[k]["mean"] for k in ("mix_pesq_nb", "mix_stoi", "mix_estoi")
+                    }
+                q_entry = {"epoch": epoch, "n": q["si_sdri"]["n"]}
+                for k in ("pesq_nb", "stoi", "estoi", "si_sdr", "si_sdri", "sdr", "sdri"):
+                    q_entry[k] = q[k]["mean"]
+                    q_entry[f"{k}_std"] = q[k]["std"]
+                q_entry["pesq_valid_n"] = q["pesq_nb"]["n"]
+                q_entry["eval_s"] = round(time.perf_counter() - t_q, 1)
+                quality["evaluations"].append(q_entry)
+                _atomic_json(quality_path, quality)
+                entry.update({f"q_{k}": q_entry[k] for k in ("pesq_nb", "stoi", "estoi", "sdri")})
+                if len(full_val_set) > len(val_set):
+                    t_f = time.perf_counter()
+                    full = summarize(evaluate_loader(model, full_val_loader, device, sr, amp_dtype=amp_dtype))
+                    entry.update(full_val_si_sdr=full["si_sdr"]["mean"], full_val_si_sdri=full["si_sdri"]["mean"],
+                                 full_val_n=full["si_sdri"]["n"], full_val_s=round(time.perf_counter() - t_f, 1))
+
+            improved = entry["val_si_sdri"] > state["best_val_si_sdri"]
+            if improved:
+                state["best_val_si_sdri"] = entry["val_si_sdri"]
+                state["best_epoch"] = epoch
+                _atomic_torch_save(
+                    best_path,
+                    {"model": model.state_dict(), "config": cfg, "epoch": epoch, "val_si_sdri": entry["val_si_sdri"]},
+                )
+            entry["best_epoch"] = state["best_epoch"]
+            metrics["epochs"].append(entry)
+            metrics["best_epoch"] = state["best_epoch"]
+            metrics["best_val_si_sdri"] = state["best_val_si_sdri"]
+
+            print(
+                f"[{run_name}] epoch {epoch}/{epochs} loss {entry['train_loss']:.3f} "
+                f"val SI-SDRi {entry['val_si_sdri']:.2f} dB (best {state['best_val_si_sdri']:.2f} @ {state['best_epoch']}) "
+                f"train {entry['epoch_train_s']:.0f}s val {entry['val_s']:.0f}s peak {entry['peak_vram_train_mb']:.0f} MB"
+                + (f" | PESQ {entry['q_pesq_nb']:.2f} STOI {entry['q_stoi']:.3f}" if "q_pesq_nb" in entry else ""),
+                flush=True,
+            )
+
+            state.update(epoch=epoch + 1, step_in_epoch=0, loss_sum=0.0, loss_count=0,
+                         skipped_steps=0, epoch_train_seconds=0.0)
+            if state["epoch"] > epochs:
+                metrics["status"] = "completed"
+            _atomic_json(metrics_path, metrics)
+            save_last()
+    except KeyboardInterrupt:
+        save_last()
+        print(f"[{run_name}] interrupted; saved {last_path} (epoch {state['epoch']} step {state['step_in_epoch']})")
+        raise
+    finally:
+        pool.shutdown(cancel_futures=True)
+    return exp_dir

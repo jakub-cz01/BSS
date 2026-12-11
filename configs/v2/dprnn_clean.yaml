@@ -1,0 +1,21 @@
+# dprnn / clean. Model size chosen by scripts/profile_vram.py (candidate 'k8_h128_r8'):
+# 4.841 M params, peak reserved VRAM 5.723 GB at batch 4 x 4 s, bf16.
+base: base.yaml
+run_name: dprnn_clean
+data:
+  variant: clean
+model:
+  type: dprnn
+  n_src: 2
+  sample_rate: 8000
+  n_filters: 64
+  kernel_size: 8
+  stride: 4
+  bn_chan: 128
+  hid_size: 128
+  chunk_size: 100
+  n_repeats: 8
+  rnn_type: LSTM
+  bidirectional: true
+  norm_type: gLN
+  mask_act: sigmoid
